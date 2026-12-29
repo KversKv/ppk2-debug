@@ -84,6 +84,21 @@ def _cmd_info(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_power(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "hold", False):
+        def _emit_ready(payload: dict[str, Any]) -> None:
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+
+        return runner.hold_power(
+            port=args.port,
+            mode=args.mode,
+            vdd_mv=args.vdd_mv,
+            on=(args.state == "on"),
+            cycle_off_ms=int(getattr(args, "cycle_off_ms", 0) or 0),
+            off_on_exit=not bool(getattr(args, "no_off_on_exit", False)),
+            mock=args.mock,
+            on_ready=_emit_ready,
+        )
     return runner.set_power(
         port=args.port,
         mode=args.mode,
@@ -276,6 +291,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pow.add_argument("--mode", choices=("ammeter", "source"), default="ammeter")
     p_pow.add_argument("--vdd-mv", type=int, default=3300, help="Voltage in mV (source: 800..5000)")
     p_pow.add_argument("--state", choices=("on", "off"), required=True, help="Enable or disable DUT output/path")
+    p_pow.add_argument(
+        "--hold",
+        action="store_true",
+        help="Keep PPK2 USB CDC serial port open until stdin closes (prevents PPK2 from cutting VOUT on port close)",
+    )
+    p_pow.add_argument(
+        "--cycle-off-ms",
+        type=int,
+        default=0,
+        help="With --hold, cut DUT power OFF for N ms before energizing ON (cold discharge in one PPK2 session)",
+    )
+    p_pow.add_argument(
+        "--no-off-on-exit",
+        action="store_true",
+        help="With --hold, do not explicitly send dut_power(False) before closing the port on exit",
+    )
     p_pow.add_argument("--mock", action="store_true", help="Use MockPPK2")
     p_pow.set_defaults(func=_cmd_power)
 

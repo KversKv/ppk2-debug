@@ -197,3 +197,65 @@ def test_digital_and_current_triggers_and_delayed_power_on(tmp_path):
     assert s3["end_reason"] == "completed"
     assert s3["power_action"] == "delayed_on_and_closed"
     assert s3["output_closed"] is True
+
+
+def test_power_hold_mock():
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--compact",
+            "power",
+            "--mock",
+            "--mode",
+            "source",
+            "--vdd-mv",
+            "3800",
+            "--state",
+            "on",
+            "--hold",
+            "--cycle-off-ms",
+            "10",
+        ],
+        input="off\n",
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0
+    lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert lines[0]["ok"] is True and lines[0]["ready"] is True and lines[0]["holding_port"] is True
+    assert lines[0]["vdd_mv"] == 3800 and lines[0]["cycle_off_ms"] == 10
+    assert lines[1]["ok"] is True and lines[1]["ready"] is False and lines[1]["off_on_exit"] is True
+
+    proc_keep = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "--compact",
+            "power",
+            "--mock",
+            "--mode",
+            "source",
+            "--vdd-mv",
+            "3800",
+            "--state",
+            "on",
+            "--hold",
+        ],
+        input="keep\n",
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc_keep.returncode == 0
+    lines_keep = [json.loads(ln) for ln in proc_keep.stdout.strip().splitlines() if ln.strip()]
+    assert len(lines_keep) == 2
+    assert lines_keep[1]["off_on_exit"] is False

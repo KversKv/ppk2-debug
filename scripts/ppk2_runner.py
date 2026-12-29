@@ -15,6 +15,7 @@ import math
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 from collections import Counter, deque
@@ -260,13 +261,101 @@ def set_power(
             "vdd_mv": int(vdd_mv),
             "dut_power_on": bool(on),
             "note": (
-                "PPK2 retains output/path state after serial close; "
-                "call power --state off when finished."
+                "DUT output/path enabled, then PPK2 serial port closed. "
+                "NOTE: Nordic PPK2 USB CDC firmware cuts DUT VOUT on port close/DTR drop; "
+                "use `power --state on --hold` to keep Vsys continuously energized."
                 if on
                 else "DUT output/path disabled."
             ),
         }
     finally:
+        driver.disconnect()
+
+
+def hold_power(
+    *,
+    port: str | None = None,
+    mode: str = "ammeter",
+    vdd_mv: int = 3300,
+    on: bool = True,
+    cycle_off_ms: int = 0,
+    off_on_exit: bool = True,
+    mock: bool = False,
+    on_ready: Any = None,
+) -> dict[str, Any]:
+    """Keep PPK2 USB CDC handle OPEN while energizing DUT so PPK2 firmware never cuts VOUT on port close.
+
+    Optionally performs an initial power-off discharge (`cycle_off_ms > 0`) before energizing.
+    Invokes `on_ready(ready_payload)` as soon as Vsys is energized, then blocks until stdin
+    receives EOF / 'quit' / 'off' (or SIGTERM/SIGINT).
+    """
+    mode = mode.strip().lower()
+    if mode not in ("ammeter", "source"):
+        raise ValueError(f"Invalid mode: {mode}")
+    if mode == "source" and not (800 <= int(vdd_mv) <= 5000):
+        raise ValueError("Source voltage must be integer 800..5000 mV")
+    if int(vdd_mv) <= 0:
+        raise ValueError("Voltage must be positive integer mV")
+
+    driver, _cal, resolved_port, serial8 = _open_ppk2(port, mock=mock)
+    t_energized: float | None = None
+    final_off = bool(off_on_exit)
+    try:
+        driver.set_mode(mode)
+        if mode == "source":
+            driver.set_source_voltage_mv(int(vdd_mv))
+        else:
+            driver.set_external_voltage_mv(int(vdd_mv))
+        if int(cycle_off_ms) > 0:
+            driver.dut_power(False)
+            time.sleep(int(cycle_off_ms) / 1000.0)
+        driver.dut_power(bool(on))
+        t_energized = time.monotonic()
+        ready_payload = {
+            "ok": True,
+            "ready": True,
+            "holding_port": True,
+            "port": resolved_port,
+            "serial": serial8,
+            "mock": mock,
+            "identify": driver.identify(),
+            "mode": mode,
+            "vdd_mv": int(vdd_mv),
+            "cycle_off_ms": int(cycle_off_ms),
+            "dut_power_on": bool(on),
+        }
+        if callable(on_ready):
+            on_ready(ready_payload)
+
+        # Hold USB CDC open until parent closes stdin or sends stop/off/keep
+        try:
+            for raw_line in sys.stdin:
+                cmd = raw_line.strip().lower()
+                if not cmd:
+                    continue
+                if cmd in ("off", "stop", "quit", "exit"):
+                    final_off = True
+                    break
+                if cmd == "keep":
+                    final_off = False
+                    break
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
+            pass
+
+        held_s = round(time.monotonic() - t_energized, 3) if t_energized is not None else 0.0
+        return {
+            **ready_payload,
+            "ready": False,
+            "holding_port": False,
+            "held_s": held_s,
+            "off_on_exit": final_off,
+        }
+    finally:
+        if final_off:
+            try:
+                driver.dut_power(False)
+            except Exception:
+                logger.debug("PPK2 dut_power(False) during hold_power exit ignored", exc_info=True)
         driver.disconnect()
 
 

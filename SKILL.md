@@ -6,6 +6,8 @@ description: >-
   real time, trigger on GPIO edges or current spikes, correlate power with
   firmware events, compare A/B captures, and analyze saved PPK2 sessions to
   assist hardware/firmware debugging.
+metadata:
+  author: KversK
 ---
 
 # Nordic PPK II Debug Skill
@@ -33,7 +35,7 @@ Pass `--mock` on `list` / `info` / `power` / `capture` to dry-run the entire wor
    - `info` connects, reads calibration, and disconnects with **zero power change**.
    - `capture` defaults to `--power unchanged` (never toggles DUT power unexpectedly).
    - Passing `--power on` turns power/path ON for the capture and **automatically turns it OFF on exit** unless `--keep-power` is set.
-   - `power --state on` or `--keep-power` leaves PPK2 energized even after closing the serial port — remind the user and call `power --state off` when done.
+   - **Important (Nordic PPK II USB CDC power hold)**: Nordic PPK II firmware cuts `VOUT` when the USB CDC serial port closes. `power --state on` without `--hold` closes the port immediately; pass **`power --state on --hold [--cycle-off-ms 800]`** to keep the port open and hold `Vsys` continuously energized until `stdin` closes (send `off` or `keep` on `stdin`, or close `stdin`, to exit).
 3. **Digital IO reference**: `D0`-`D7` require the logic cable `GND` tied to DUT ground and `VCC` tied to DUT I/O rail (`1.6-5.5 V` input reference, not a power output). Pass `--unverified-logic` if the logic cable is not connected.
 
 ## Standard Debug Loop

@@ -107,7 +107,7 @@ python scripts/ppk2_cli.py window --latest --time-ref trigger --start-ms -0.5 --
 
 - **Ammeter mode (`--mode ammeter`, default)**: External supply -> `VIN`, `VOUT` -> DUT; `--vdd-mv` is used only for ADC calibration math and never drives the PPK2 regulator.
 - **Source Meter mode (`--mode source`)**: Do **not** connect an external power supply to `VIN`. `--vdd-mv` strictly enforces integer `800..5000` mV.
-- **Power ownership**: `capture` defaults to `--power unchanged`. When `--power on` (or `--power-on-after-ms`) is used, output is automatically disabled on exit unless `--keep-power` is explicitly passed. PPK2 retains output state after serial disconnect when `--keep-power` or `power --state on` is used — call `power --state off` when done.
+- **Power ownership & USB CDC power hold**: `capture` defaults to `--power unchanged`. When `--power on` (or `--power-on-after-ms`) is used, output is automatically disabled on exit unless `--keep-power` is explicitly passed. Note that Nordic PPK II firmware cuts `VOUT` when the USB CDC serial port closes — use `power --state on --hold [--cycle-off-ms 800]` to keep the port open and hold `VOUT` continuously energized until `stdin` closes (`off` / `keep`).
 - **Digital IO (`D0`–`D7`)**: Connect logic `GND` to DUT ground and logic `VCC` to the DUT I/O rail (`1.6–5.5 V` reference input, not a power supply).
 
 ---
