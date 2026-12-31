@@ -259,3 +259,42 @@ def test_power_hold_mock():
     lines_keep = [json.loads(ln) for ln in proc_keep.stdout.strip().splitlines() if ln.strip()]
     assert len(lines_keep) == 2
     assert lines_keep[1]["off_on_exit"] is False
+
+
+def test_vdi_passthrough_port_discovery_and_env_port(monkeypatch, capsys):
+    from ppk2_core.serial_backend import SerialPortInfo, normalize_port_name
+
+    # Windows port normalization
+    if sys.platform == "win32":
+        assert normalize_port_name("3") == "COM3"
+        assert normalize_port_name("com12") == "COM12"
+
+    # Simulate VDI passthrough ports with no USB VID/PID/description metadata
+    fake_ports = [
+        SerialPortInfo("COM3", "", "", None, None, None, None),
+        SerialPortInfo("COM4", "", "", None, None, None, None),
+    ]
+    monkeypatch.setattr(runner, "list_serial_ports", lambda: fake_ports)
+    monkeypatch.delenv("PPK2_PORT", raising=False)
+
+    code, listed = _run_cli(capsys, "list")
+    assert code == 0 and listed["ok"] is True
+    assert listed["auto_detect_status"] == "unidentified_ports"
+    assert listed["needs_user_port"] is True
+    assert listed["available_ports"] == ["COM3", "COM4"]
+
+    # Calling info without --port or PPK2_PORT emits structured PortSelectionRequiredError
+    code, err = _run_cli(capsys, "info")
+    assert code == 1 and err["ok"] is False
+    assert err["error_code"] == "port_selection_required"
+    assert err["action_required"] == "ask_user_for_port"
+    assert err["reason"] == "unidentified_ports"
+    assert err["available_ports"] == ["COM3", "COM4"]
+
+    # Setting PPK2_PORT resolves without requiring --port
+    monkeypatch.setenv("PPK2_PORT", "com4" if sys.platform == "win32" else "/dev/ttyACM1")
+    resolved_port, serial8 = runner.resolve_port(None, mock=False)
+    assert resolved_port == ("COM4" if sys.platform == "win32" else "/dev/ttyACM1")
+    assert serial8 == ""
+    assert runner._port_device_key(resolved_port) in ("COM4", "ttyACM1")
+

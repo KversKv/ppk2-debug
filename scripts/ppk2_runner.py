@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -39,6 +40,11 @@ from ppk2_core.capture_store import (
     new_session_dir,
 )
 from ppk2_core.driver import PPK2
+from ppk2_core.serial_backend import (
+    list_serial_ports,
+    normalize_port_name,
+    open_serial,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +77,58 @@ def default_results_root() -> str:
 # Device discovery & connection helpers
 # ---------------------------------------------------------------------------
 
+class PortSelectionRequiredError(RuntimeError):
+    """Raised when a PPK2 COM port cannot be uniquely auto-identified."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        devices: list[dict[str, Any]],
+        other_candidates: list[dict[str, Any]],
+        all_ports: list[dict[str, Any]],
+        hint: str,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = "port_selection_required"
+        self.action_required = "ask_user_for_port"
+        self.reason = reason
+        self.devices = devices
+        self.other_candidates = other_candidates
+        self.all_ports = all_ports
+        self.available_ports = [p["port"] for p in all_ports]
+        self.hint = hint
+
+    def to_error_payload(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "error_code": self.error_code,
+            "action_required": self.action_required,
+            "reason": self.reason,
+            "devices": self.devices,
+            "other_candidates": self.other_candidates,
+            "all_ports": self.all_ports,
+            "available_ports": self.available_ports,
+            "hint": self.hint,
+        }
+
+
+def _get_env_port() -> str | None:
+    raw = os.environ.get("PPK2_PORT", "").strip()
+    return normalize_port_name(raw) if raw else None
+
+
+def _port_device_key(port: str) -> str:
+    """Build a safe short identifier for session folder naming when USB serial is absent."""
+    cleaned = port.strip()
+    if cleaned.startswith("\\\\.\\"):
+        cleaned = cleaned[4:]
+    cleaned = os.path.basename(cleaned)
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", cleaned).strip("_")
+    return cleaned or "device"
+
+
 def _is_primary_ppk2_port(port_info: Any) -> bool:
     """Identify the primary PPK2 data CDC interface across Windows/macOS/Linux."""
     desc = getattr(port_info, "description", None) or ""
@@ -87,24 +145,35 @@ def _is_primary_ppk2_port(port_info: Any) -> bool:
 
 
 def list_devices(mock: bool = False) -> dict[str, Any]:
-    """Enumerate Nordic PPK2 USB CDC candidate ports without probing unrelated ports."""
+    """Enumerate Nordic PPK2 USB CDC candidate ports and all system ports without probing."""
     if mock:
+        mock_dev = {
+            "port": "MOCK_PPK2",
+            "serial": "MOCK0001",
+            "description": f"{_PPK2_DESC_PREFIX} (Mock)",
+            "location": "mock.1",
+            "vid": f"0x{_NORDIC_VID:04X}",
+            "pid": f"0x{_PPK2_PID:04X}",
+            "hwid": "MOCK",
+        }
         return {
             "mock": True,
-            "devices": [{
-                "port": "MOCK_PPK2",
-                "serial": "MOCK0001",
-                "description": f"{_PPK2_DESC_PREFIX} (Mock)",
-                "location": "mock.1",
-            }],
+            "devices": [mock_dev],
             "other_candidates": [],
+            "all_ports": [mock_dev],
+            "available_ports": ["MOCK_PPK2"],
+            "env_port": None,
+            "auto_detect_status": "ok",
+            "needs_user_port": False,
+            "hint": None,
         }
 
-    import serial.tools.list_ports
-
+    env_port = _get_env_port()
+    ports = list_serial_ports()
     devices: list[dict[str, Any]] = []
     others: list[dict[str, Any]] = []
-    for p in serial.tools.list_ports.comports():
+    all_ports: list[dict[str, Any]] = []
+    for p in ports:
         desc = p.description or ""
         loc = getattr(p, "location", None) or ""
         vid = getattr(p, "vid", None)
@@ -117,46 +186,139 @@ def list_devices(mock: bool = False) -> dict[str, Any]:
             "location": loc,
             "vid": f"0x{vid:04X}" if vid is not None else None,
             "pid": f"0x{pid:04X}" if pid is not None else None,
+            "hwid": getattr(p, "hwid", None) or "",
         }
+        all_ports.append(info)
         if _is_primary_ppk2_port(p):
             devices.append(info)
         elif desc.startswith(_PPK2_DESC_PREFIX) or vid == _NORDIC_VID:
             others.append(info)
-    return {"mock": False, "devices": devices, "other_candidates": others}
+
+    available_ports = [p["port"] for p in all_ports]
+    if len(devices) == 1:
+        status = "ok"
+        hint: str | None = (
+            f"PPK2_PORT={env_port} is set and will be used by default (pass --port to override)."
+            if env_port
+            else None
+        )
+    elif len(devices) > 1:
+        status = "multiple_ppk2"
+        ports_str = ", ".join(
+            f"{d['port']}({d['serial']})" if d["serial"] else d["port"] for d in devices
+        )
+        hint = (
+            f"Multiple PPK2 devices detected ({ports_str}); ask the user to choose a COM port "
+            "and pass --port <COMx> (or set PPK2_PORT)."
+        )
+    elif others:
+        status = "nordic_nonstandard"
+        ports_str = ", ".join(d["port"] for d in others)
+        hint = (
+            f"Found Nordic CDC port(s) without standard data-interface metadata ({ports_str}); "
+            "ask the user to specify --port <COMx> (or set PPK2_PORT)."
+        )
+    elif all_ports:
+        status = "unidentified_ports"
+        ports_str = ", ".join(available_ports)
+        hint = (
+            "Could not auto-identify a PPK2 from USB metadata (typical in VDI / passthrough "
+            f"serial port environments). Available ports: {ports_str}. Do NOT probe unrelated "
+            "ports; ask the user to specify the PPK2 COM port and pass --port <COMx> "
+            "(or set PPK2_PORT)."
+        )
+    else:
+        status = "no_ports"
+        hint = (
+            "No serial ports detected. Check USB/VDI passthrough, or ask the user for the "
+            "exact COM port number and pass --port <COMx>."
+        )
+
+    needs_user_port = (status != "ok") and (not env_port)
+    if env_port and status != "ok":
+        hint = (
+            f"Auto-detection status is '{status}', using PPK2_PORT={env_port} as default "
+            "(pass --port to override)."
+        )
+
+    return {
+        "mock": False,
+        "devices": devices,
+        "other_candidates": others,
+        "all_ports": all_ports,
+        "available_ports": available_ports,
+        "env_port": env_port,
+        "auto_detect_status": status,
+        "needs_user_port": needs_user_port,
+        "hint": hint,
+    }
 
 
 def resolve_port(port: str | None, mock: bool = False) -> tuple[str, str]:
-    """Resolve target port and 8-char serial. Auto-picks only when exactly 1 PPK2 exists."""
-    listing = list_devices(mock=mock)
-    devices = listing["devices"]
+    """Resolve target port and 8-char serial.
+
+    Priority: explicit `--port` > `PPK2_PORT` env var > single auto-detected PPK2.
+    Raises `PortSelectionRequiredError` when manual user selection is required.
+    """
     if mock:
         return (port or "MOCK_PPK2"), "MOCK0001"
-    if port:
+
+    listing = list_devices(mock=False)
+    devices = listing["devices"]
+    others = listing["other_candidates"]
+    all_ports = listing["all_ports"]
+
+    explicit = (port or "").strip() or _get_env_port()
+    if explicit:
+        resolved = normalize_port_name(explicit)
         serial8 = next(
-            (d["serial"] for d in devices if d["port"].upper() == port.upper()),
+            (d["serial"] for d in devices if d["port"].upper() == resolved.upper()),
             "",
         )
         if not serial8:
             serial8 = next(
-                (
-                    d["serial"]
-                    for d in listing["other_candidates"]
-                    if d["port"].upper() == port.upper()
-                ),
+                (d["serial"] for d in others if d["port"].upper() == resolved.upper()),
                 "",
             )
-        return port, serial8
+        if not serial8:
+            serial8 = next(
+                (d["serial"] for d in all_ports if d["port"].upper() == resolved.upper()),
+                "",
+            )
+        return resolved, serial8
+
     if len(devices) == 1:
         return devices[0]["port"], devices[0]["serial"]
-    if len(devices) == 0:
-        hint = ""
-        if listing["other_candidates"]:
-            ports_str = ", ".join(d["port"] for d in listing["other_candidates"])
-            hint = f" (found non-standard Nordic CDC ports: {ports_str}; pass --port explicitly if needed)"
-        raise RuntimeError(f"No PPK2 device found{hint}")
-    ports_str = ", ".join(f"{d['port']}({d['serial']})" for d in devices)
-    raise RuntimeError(
-        f"Multiple PPK2 devices found ({ports_str}); specify --port explicitly"
+
+    status = listing["auto_detect_status"]
+    hint = listing["hint"] or "Ask the user to specify --port <COMx> (or set PPK2_PORT)."
+    if status == "multiple_ppk2":
+        ports_str = ", ".join(
+            f"{d['port']}({d['serial']})" if d["serial"] else d["port"] for d in devices
+        )
+        msg = f"Multiple PPK2 devices found ({ports_str}); specify --port explicitly"
+    elif status == "nordic_nonstandard":
+        ports_str = ", ".join(d["port"] for d in others)
+        msg = f"Found non-standard Nordic CDC port(s) ({ports_str}); specify --port explicitly"
+    elif status == "unidentified_ports":
+        ports_str = ", ".join(listing["available_ports"])
+        msg = (
+            "Cannot auto-identify PPK2 port (serial ports lack USB VID/PID/description, "
+            f"e.g. VDI passthrough). Available ports: {ports_str}; ask user to specify --port <COMx>"
+        )
+    else:
+        msg = (
+            "No PPK2 device or serial port detected; check connection/VDI passthrough "
+            "or ask user to specify --port <COMx>"
+        )
+
+    raise PortSelectionRequiredError(
+        msg,
+        reason=status,
+        devices=devices,
+        other_candidates=others,
+        all_ports=all_ports,
+        hint=hint,
     )
 
 
@@ -171,12 +333,10 @@ def _open_ppk2(port: str | None, mock: bool = False):
         cal = codec.parse_metadata(driver.metadata_text)
         return driver, cal, resolved_port, serial8
 
-    import serial
-
     try:
-        transport = serial.Serial(
-            port=resolved_port,
-            baudrate=1_000_000,
+        transport = open_serial(
+            resolved_port,
+            1_000_000,
             timeout=0.05,
             write_timeout=1.0,
         )
@@ -193,18 +353,32 @@ def _open_ppk2(port: str | None, mock: bool = False):
                 f"Port {resolved_port} is busy (in use by another application such as "
                 f"nRF Connect Power Profiler); disconnect it first. ({msg})"
             ) from exc
+        if (
+            isinstance(exc, FileNotFoundError)
+            or "FileNotFoundError" in msg
+            or "找不到指定的文件" in msg
+            or "cannot find the file" in msg.lower()
+        ):
+            raise RuntimeError(
+                f"Serial port {resolved_port} does not exist or is not accessible. "
+                f"Run `list` or ask the user to verify the COM port number. ({msg})"
+            ) from exc
         raise
     try:
         driver = PPK2(transport=transport)
         driver.connect()
         cal = codec.parse_metadata(driver.metadata_text)
         return driver, cal, resolved_port, serial8
-    except Exception:
+    except Exception as exc:
         try:
             transport.close()
         except Exception:
             logger.debug("Transport close after failed connect ignored", exc_info=True)
-        raise
+        raise RuntimeError(
+            f"PPK2 handshake failed on {resolved_port}: {exc}. "
+            f"Verify that {resolved_port} is the PPK2 data COM port "
+            "(PPK2 exposes two USB CDC ports; in VDI passthrough, try the other COM port if unsure)."
+        ) from exc
 
 
 def get_device_info(port: str | None = None, mock: bool = False) -> dict[str, Any]:
@@ -1056,7 +1230,7 @@ def run_capture(cfg: SkillCaptureConfig) -> dict[str, Any]:
         session_dir = (
             os.path.abspath(cfg.out_dir)
             if cfg.out_dir
-            else new_session_dir(cfg.results_root, serial8 or "device")
+            else new_session_dir(cfg.results_root, serial8 or _port_device_key(resolved_port))
         )
         if cfg.capture == "timed":
             planned = cfg.duration_samples

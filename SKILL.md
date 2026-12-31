@@ -38,12 +38,31 @@ Pass `--mock` on `list` / `info` / `power` / `capture` to dry-run the entire wor
    - **Important (Nordic PPK II USB CDC power hold)**: Nordic PPK II firmware cuts `VOUT` when the USB CDC serial port closes. `power --state on` without `--hold` closes the port immediately; pass **`power --state on --hold [--cycle-off-ms 800]`** to keep the port open and hold `Vsys` continuously energized until `stdin` closes (send `off` or `keep` on `stdin`, or close `stdin`, to exit).
 3. **Digital IO reference**: `D0`-`D7` require the logic cable `GND` tied to DUT ground and `VCC` tied to DUT I/O rail (`1.6-5.5 V` input reference, not a power output). Pass `--unverified-logic` if the logic cable is not connected.
 
+## Port Discovery & VDI / Passthrough Serial Ports (Mandatory)
+
+In VDI or serial-port passthrough environments, COM ports often expose **only the port number** (`COM3`, `COM4`, ...) without USB VID/PID, description, serial number, or location metadata.
+
+1. **Always run `list` first** (unless the user already specified a COM port or `PPK2_PORT` is set):
+   ```bash
+   python scripts/ppk2_cli.py list
+   ```
+   `list` enumerates auto-identified PPK2 ports (`devices`), non-standard Nordic CDC candidates (`other_candidates`), and **all system/registry serial ports (`all_ports` / `available_ports`)** without opening or probing any port.
+2. **When auto-detection cannot uniquely identify the PPK2** — i.e., `list` returns `needs_user_port: true` (`auto_detect_status` is `"unidentified_ports"`, `"multiple_ppk2"`, `"nordic_nonstandard"`, or `"no_ports"`), OR `info` / `power` / `capture` returns `error_code: "port_selection_required"` (`action_required: "ask_user_for_port"`):
+   - **NEVER auto-probe or guess unknown COM ports** (opening unrelated UART/debug ports or sending binary bytes can reset or disrupt the DUT).
+   - **Ask the user to specify the PPK2 COM port**, presenting `available_ports` (and `devices` / `other_candidates` if any) as candidates. Even if `available_ports` is empty in a locked-down VDI, the user can still pass an explicit `COMx`.
+3. **Use the user-specified port**:
+   - Pass `--port <COMx>` (accepts `COM3`, `com3`, or `3` on Windows) to `info` / `power` / `capture`, or set `PPK2_PORT=<COMx>` for the session (`--port` always overrides `PPK2_PORT`).
+   - Run `info --port <COMx>` first to confirm the PPK2 metadata handshake succeeds before energizing or capturing.
+   - If the handshake fails on that port, remind the user that PPK2 exposes **two USB CDC COM ports** (only one is the data/control interface), so they may need to try the other port.
+
 ## Standard Debug Loop
 
-1. **Discover & verify device**:
+1. **Discover & verify device** (if `list` reports `needs_user_port: true`, ask the user for the port and pass `--port <COMx>` or set `PPK2_PORT`):
    ```bash
    python scripts/ppk2_cli.py list
    python scripts/ppk2_cli.py info
+   # In VDI / passthrough or multi-PPK2 setups:
+   python scripts/ppk2_cli.py info --port COM3
    ```
 2. **Capture a trace** (inline JSON summary is returned automatically):
    - **Timed capture** (steady-state or periodic activity):

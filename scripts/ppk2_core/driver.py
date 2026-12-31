@@ -28,6 +28,7 @@ _CMD_GET_META_DATA = 0x19
 _VDD_MIN_MV = 800
 _VDD_MAX_MV = 5000
 _META_TIMEOUT_S = 2.0
+_META_MAX_BYTES = 16384
 
 
 class PPK2Error(RuntimeError):
@@ -68,9 +69,13 @@ class PPK2:
                 if chunk:
                     buf += chunk
                     if b"END" in buf:
-                        self.metadata_text = buf.decode("utf-8")
+                        self.metadata_text = buf.decode("utf-8", errors="replace")
                         logger.info("PPK2 metadata received (%d bytes)", len(buf))
                         return True
+                    if len(buf) > _META_MAX_BYTES:
+                        raise PPK2ConnectionError(
+                            "PPK2 metadata handshake aborted (received >16 KB without END marker)"
+                        )
                 else:
                     time.sleep(0.01)
             raise PPK2ConnectionError(

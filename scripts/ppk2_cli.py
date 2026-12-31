@@ -277,17 +277,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compact", action="store_true", help="Emit single-line compact JSON")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_list = sub.add_parser("list", help="List connected PPK2 USB CDC ports")
+    p_list = sub.add_parser(
+        "list",
+        help="List connected PPK2 USB CDC ports and all available serial ports (supports VDI passthrough)",
+    )
     p_list.add_argument("--mock", action="store_true", help="Use MockPPK2 instead of hardware")
     p_list.set_defaults(func=_cmd_list)
 
     p_info = sub.add_parser("info", help="Read PPK2 metadata and calibration (zero power change)")
-    p_info.add_argument("--port", default=None, help="Serial port (auto-detected if single PPK2)")
+    p_info.add_argument(
+        "--port",
+        default=None,
+        help="Serial port (e.g. COM3; auto-detected if single PPK2, or set PPK2_PORT env var)",
+    )
     p_info.add_argument("--mock", action="store_true", help="Use MockPPK2")
     p_info.set_defaults(func=_cmd_info)
 
     p_pow = sub.add_parser("power", help="Configure mode/voltage and turn DUT power/path on or off")
-    p_pow.add_argument("--port", default=None, help="Serial port")
+    p_pow.add_argument(
+        "--port",
+        default=None,
+        help="Serial port (e.g. COM3; auto-detected if single PPK2, or set PPK2_PORT env var)",
+    )
     p_pow.add_argument("--mode", choices=("ammeter", "source"), default="ammeter")
     p_pow.add_argument("--vdd-mv", type=int, default=3300, help="Voltage in mV (source: 800..5000)")
     p_pow.add_argument("--state", choices=("on", "off"), required=True, help="Enable or disable DUT output/path")
@@ -311,7 +322,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pow.set_defaults(func=_cmd_power)
 
     p_cap = sub.add_parser("capture", help="Capture 100 kS/s current + D0-D7 digital IO")
-    p_cap.add_argument("--port", default=None, help="Serial port (auto-detected if single PPK2)")
+    p_cap.add_argument(
+        "--port",
+        default=None,
+        help="Serial port (e.g. COM3; auto-detected if single PPK2, or set PPK2_PORT env var)",
+    )
     p_cap.add_argument("--mock", action="store_true", help="Use MockPPK2")
     p_cap.add_argument("--mode", choices=("ammeter", "source"), default="ammeter")
     p_cap.add_argument("--vdd-mv", type=int, default=3300, help="Voltage in mV (source: 800..5000)")
@@ -471,6 +486,10 @@ def main(argv: list[str] | None = None) -> int:
         data = args.func(args)
         _emit_json({"ok": True, **data}, compact=args.compact)
         return 0
+    except runner.PortSelectionRequiredError as exc:
+        logger.warning("ppk2_cli requires explicit port: %s", exc)
+        _emit_json({"ok": False, **exc.to_error_payload()}, compact=args.compact)
+        return 1
     except Exception as exc:
         logger.error("ppk2_cli failed: %s", exc, exc_info=True)
         _emit_json({"ok": False, "error": str(exc)}, compact=args.compact)
